@@ -15,8 +15,10 @@
  *     index - even of a possibly wrong, huge value - is considered valid, since
  *     the interpreter is unable to detect the error condition."*
  *
- * So a dynamic dimension can never be checked and a fixed one always can. The
- * declarations carry both, one per dimension:
+ * So a dynamic dimension can never be checked and a fixed one always can. An
+ * index is judged when it is a literal, or a variable that can only ever hold
+ * one number (`gdl/constants.ts`). The declarations carry both kinds of
+ * dimension, one per axis:
  *
  *     DIM a[4]        fixed 4
  *     DIM a[]         dynamic
@@ -58,8 +60,11 @@ import type { TextDocument } from 'vscode-languageserver-textdocument';
 import type { GdlDocument } from '../gdl/analyzer';
 import type { Token } from '../gdl/lexer';
 import { lookupWithVariants } from '../gdl/keywords';
-import { libPartFor } from '../gdl/libpart';
-import { sharedScriptsFor, type TextResolver } from '../gdl/masterScript';
+import { libPartFor, type LibPart } from '../gdl/libpart';
+import { sharedScriptsFor, siblingScripts, type TextResolver } from '../gdl/masterScript';
+import { constantNumbers } from '../gdl/constants';
+import { assignmentAt, clauseStarts } from '../gdl/assignments';
+import { binaryOperator } from './operators';
 
 export const SOURCE = 'gdl';
 
@@ -91,9 +96,8 @@ function closeBracket(tokens: readonly Token[], open: number): number {
 }
 
 /**
- * Reads the constant index inside `[from, to)`, or null when it is anything
- * else — a variable, an expression, a function call. Only literals can be
- * checked; everything else is the interpreter's problem.
+ * Reads the literal index inside `[from, to)`, or null when it is anything
+ * else — a variable, an expression, a function call.
  */
 function constantIndex(tokens: readonly Token[], from: number, to: number): number | null {
 	let i = from;
@@ -151,6 +155,26 @@ function declaredArrays(doc: GdlDocument): Map<string, ArrayDecl> {
 	return arrays;
 }
 
+/**
+ * The loosest bound any `DIM` in `docs` gives one axis of an array: null when
+ * one of them leaves it dynamic.
+ */
+function widestBound(docs: readonly GdlDocument[], name: string, axis: number): Dimension {
+	let widest = 0;
+	for (const doc of docs) {
+		for (const stmt of doc.statements) {
+			if (stmt.head !== 'dim') continue;
+			for (const decl of parseDim(stmt.tokens)) {
+				if (decl.name.toLowerCase() !== name) continue;
+				const bound = decl.dims[axis];
+				if (typeof bound !== 'number') return null;
+				widest = Math.max(widest, bound);
+			}
+		}
+	}
+	return widest;
+}
+
 /** "one", "two" — the guide has no other array shape to name. */
 function dimensionWord(n: number): string {
 	return n === 1 ? 'one' : n === 2 ? 'two' : String(n);
@@ -172,8 +196,9 @@ export function provideArrayDiagnostics(
 	// `labels.ts` makes about a master script it cannot find.
 	const libpart = libPartFor(doc.uri);
 	const inherited = new Map<string, ArrayDecl>();
+	const shared = libpart ? sharedScriptsFor(doc.uri, resolve) : [];
 	if (libpart) {
-		for (const other of sharedScriptsFor(doc.uri, resolve)) {
+		for (const other of shared) {
 			for (const [key, decl] of declaredArrays(other)) {
 				if (!inherited.has(key)) inherited.set(key, decl);
 			}
@@ -192,6 +217,30 @@ export function provideArrayDiagnostics(
 			message,
 			source: SOURCE,
 		});
+	};
+
+	// Built on the first variable index met, most scripts having none.
+	let constants: Map<string, number> | undefined;
+
+	/**
+	 * The number a variable index stands for. Parameters and keywords get their
+	 * values from outside the script, and outside a library part nothing says
+	 * which names those are, so there the check stands down.
+	 */
+	const constantValue = (tok: Token): number | null => {
+		if (!libpart || tok.type !== 'identifier' || tok.lower.includes('.')) return null;
+		if (libpart.parameters.has(tok.lower) || lookupWithVariants(tok.text)) return null;
+		if (!constants) {
+			const writers = [doc, ...shared];
+			// A master subroutine runs on behalf of whichever script jumped to
+			// it, and reads what that script wrote.
+			if (doc.script === '1d') writers.push(...siblingScripts(doc.uri, resolve));
+			constants = constantNumbers(writers);
+		}
+		const value = constants.get(tok.lower);
+		// A variable stuck at 0 is a counter whose increments were commented
+		// out, its reads guarded by `IF n > 0` — not an index anyone runs.
+		return value !== undefined && value !== 0 && Number.isInteger(value) ? value : null;
 	};
 
 	for (const stmt of doc.statements) {
@@ -225,8 +274,11 @@ export function provideArrayDiagnostics(
 
 			for (let axis = 0; isOp(toks[at], '['); axis++) {
 				const end = closeBracket(toks, at);
-				const index = constantIndex(toks, at + 1, end - 1);
 				const indexTok = toks[at + 1];
+				const literal = constantIndex(toks, at + 1, end - 1);
+				const index = literal ?? (end === at + 3 ? constantValue(indexTok) : null);
+				// A variable is named beside the number it stands for.
+				const via = literal === null ? ` (the value of \`${indexTok?.text}\`)` : '';
 
 				// One index too many. Only a `DIM` in reach says how many an array
 				// takes: a parameter array's are set in the dialog, and the guide
@@ -252,18 +304,24 @@ export function provideArrayDiagnostics(
 						report(
 							indexTok,
 							span,
-							`Array indices start at 1 in GDL, so \`${tok.text}[${index}]\` does not exist.`,
+							`Array indices start at 1 in GDL, so \`${tok.text}[${index}]\`${via} does not exist.`,
 						);
 					} else {
 						// Only a fixed dimension has a bound worth checking;
 						// a dynamic one grows to fit whatever it is given.
-						const bound = decl?.dims[axis];
+						// A named index reaches subroutines whose `DIM` runs first
+						// but stands further down, so it is measured against the
+						// widest of them rather than the latest in source order.
+						const bound =
+							literal !== null || !decl
+								? decl?.dims[axis]
+								: widestBound([doc, ...shared], tok.lower, axis);
 						if (typeof bound === 'number' && index > bound) {
 							report(
 								indexTok,
 								span,
 								`\`${decl!.name}\` is declared with ${bound} element${bound === 1 ? '' : 's'}${axisName}, ` +
-									`so index ${index} is out of bounds.`,
+									`so index ${index}${via} is out of bounds.`,
 							);
 						}
 					}
@@ -313,5 +371,192 @@ export function provideArrayDiagnostics(
 		}
 	}
 
+	// Every declaration in reach, whatever its place in the file: source order
+	// is not execution order once `GOSUB` is in play, and a name is an array
+	// for the whole script once it is `DIM`med anywhere in it.
+	const everywhere = new Map(inherited);
+	for (const [key, decl] of declaredArrays(doc)) everywhere.set(key, decl);
+	checkWholeArrays(doc, everywhere, libpart, report);
+
 	return diagnostics;
+}
+
+/**
+ * Whole-array references where one value is wanted.
+ *
+ * The guide (§ DIM): *"Writing the array name without actual indices means
+ * referencing the whole array (or a line of a two-dimensional array) which is
+ * accepted in some cases (CALL, PRINT, LET, PUT, REQUEST, INPUT, OUTPUT, SPLIT
+ * statements)."* Confirmed and widened by the project owner: a whole array
+ * expands wherever values are given *as a list* — a command's arguments, so
+ * every geometry command too, `VALUES`, `PUT`, a `CALL`'s parameters. What is
+ * left is an expression, which wants exactly one value:
+ *
+ *     arr_b[arr_a]          <- an index
+ *     x = arr_a + 1         <- an operand
+ *     IF arr_a THEN         <- a condition
+ *
+ * So the check asks the question from the other end — not "is this a list?",
+ * which would need every command's syntax, but "is this an expression?", which
+ * the tokens either side of the name answer on their own. A name standing alone
+ * between commas, or alone on the right of an assignment, is never judged.
+ */
+
+/** Functions documented as taking a whole array, or writing one back. */
+const WHOLE_ARRAY_FUNCTIONS = new Set([
+	'vardim1', 'vardim2',
+	'request', 'split', 'input', 'libraryglobal', 'application_query',
+	// An add-on's arguments are its own business, and the corpus hands it
+	// whole arrays to fill — 38 calls in 11 files, `_resPolyIDArray` and kin.
+	'callfunction',
+]);
+
+/** Words a condition or a loop bound stands next to. */
+const CONDITION_BEFORE = new Set(['if', 'while', 'until', 'to', 'step', 'goto', 'gosub', 'not']);
+const CONDITION_AFTER = new Set(['then', 'do', 'to', 'step', 'goto', 'gosub']);
+
+type Reporter = (tok: Token, length: number, message: string, severity?: DiagnosticSeverity) => void;
+
+/**
+ * Indices of every `=` in the statement that assigns rather than compares —
+ * a clause opening `x =`, `LET x =`, `FOR i =`, and the `name = value` pairs of
+ * a `PARAMETERS` list (the macro's or this part's own) or of a material's
+ * `ADDITIONAL_DATA`, which hands whole colour arrays over the same way —
+ * `C4D_ChCol_Color = tmp_C4D_ChCol_Color`, 37 times in two corpus parts. Every
+ * other `=` asks a question, and a whole array cannot be one side of one.
+ */
+const PAIR_LISTS = new Set(['parameters', 'additional_data', 'returned_parameters']);
+
+function assigningEquals(toks: readonly Token[]): Set<number> {
+	const found = new Set<number>();
+	const at = (i: number) => {
+		const a = assignmentAt(toks, i);
+		if (a) found.add(a.eq);
+	};
+	for (const start of clauseStarts(toks)) {
+		at(start);
+		const word = toks[start];
+		if (word?.type === 'identifier' && (word.lower === 'let' || word.lower === 'for')) at(start + 1);
+	}
+	let inParameters = false;
+	for (let i = 0; i < toks.length; i++) {
+		const t = toks[i];
+		if (t.type === 'identifier' && PAIR_LISTS.has(t.lower)) {
+			inParameters = t.lower !== 'returned_parameters';
+			if (inParameters) at(i + 1);
+			continue;
+		}
+		if (!inParameters) continue;
+		if (t.type === 'identifier' && t.lower === 'all') at(i + 1);
+		else if (isOp(t, ',')) at(i + 1);
+	}
+	return found;
+}
+
+/** For each token, the index of the innermost bracket around it, or -1. */
+function enclosingBrackets(toks: readonly Token[]): number[] {
+	const out: number[] = [];
+	const stack: number[] = [];
+	for (let i = 0; i < toks.length; i++) {
+		const t = toks[i];
+		if (t.type === 'operator' && (t.text === ')' || t.text === ']')) stack.pop();
+		out.push(stack.length ? stack[stack.length - 1] : -1);
+		if (t.type === 'operator' && (t.text === '(' || t.text === '[')) stack.push(i);
+	}
+	return out;
+}
+
+/** Why a whole array cannot stand where it does, or undefined when it can. */
+function expressionContext(
+	toks: readonly Token[],
+	from: number,
+	to: number,
+	opener: number,
+	assigns: ReadonlySet<number>,
+): string | undefined {
+	if (opener >= 0) {
+		const open = toks[opener];
+		if (open.text === '[') return 'an index';
+		const callee = toks[opener - 1];
+		if (callee?.type === 'identifier') {
+			const kw = lookupWithVariants(callee.text);
+			const base = callee.lower.replace(/\{\d+\}$/, '');
+			if (kw?.kind === 'function' && !WHOLE_ARRAY_FUNCTIONS.has(base)) {
+				return `an argument of \`${callee.text.toUpperCase()}\``;
+			}
+		} else if (!(callee?.type === 'operator' && callee.text === ']')) {
+			// A bare paren groups an expression.
+			return 'a bracketed expression';
+		}
+	}
+
+	const prev = toks[from - 1];
+	const next = toks[to];
+	const operatorAt = (tok: Token | undefined, index: number) =>
+		binaryOperator(tok) !== undefined && !(tok!.text === '=' && assigns.has(index));
+
+	if (operatorAt(prev, from - 1) || operatorAt(next, to)) return 'an operand';
+	if (prev?.type === 'identifier' && CONDITION_BEFORE.has(prev.lower)) return 'a condition';
+	if (next?.type === 'identifier' && CONDITION_AFTER.has(next.lower)) return 'a condition';
+	return undefined;
+}
+
+function checkWholeArrays(
+	doc: GdlDocument,
+	declared: ReadonlyMap<string, ArrayDecl>,
+	libpart: LibPart | undefined,
+	report: Reporter,
+): void {
+	for (const stmt of doc.statements) {
+		if (stmt.head === 'dim') continue;
+		const toks = stmt.tokens;
+		let assigns: Set<number> | undefined;
+		let brackets: number[] | undefined;
+
+		for (let i = 0; i < toks.length; i++) {
+			const tok = toks[i];
+			if (tok.type !== 'identifier') continue;
+			// A dict member is not an array variable — see the undeclared check.
+			if (tok.lower.includes('.') || isOp(toks[i - 1], '.')) continue;
+
+			// How many indices make one value: a `DIM` in reach says, while an
+			// array parameter is only ever judged bare. `paramlist.xml` may say
+			// whether a name is an array, but not how many dimensions it has once
+			// a `CALL` hands it "an array with arbitrary dimensions" — the rule
+			// the too-many-indices check obeys above, so `p[i]` on a parameter is
+			// never taken for a row. A name the keyword table owns is skipped:
+			// Archicad's array globals are never ours to judge.
+			const decl = declared.get(tok.lower);
+			const rank =
+				decl?.dims.length ??
+				(!lookupWithVariants(tok.text) && libpart?.parameters.get(tok.lower)?.dimensions ? 1 : undefined);
+			if (!rank) continue;
+
+			let end = i + 1;
+			let indices = 0;
+			while (isOp(toks[end], '[')) {
+				end = closeBracket(toks, end);
+				indices++;
+			}
+			if (indices >= rank) continue;
+
+			assigns ??= assigningEquals(toks);
+			brackets ??= enclosingBrackets(toks);
+			const context = expressionContext(toks, i, end, brackets[i], assigns);
+			if (context) {
+				const shown = toks.slice(i, end).map((t) => t.text).join('');
+				report(
+					tok,
+					toks[end - 1].end - tok.start,
+					indices === 0
+						? `\`${tok.text}\` is a whole array, which cannot stand as ${context}: ` +
+								`write \`${tok.text}${'[…]'.repeat(rank)}\` for an element. A whole array is ` +
+								`only accepted as an item of a list — a command's arguments, \`PUT\`, \`VALUES\`, a \`CALL\`.`
+						: `\`${shown}\` is a whole row of the two-dimensional array \`${tok.text}\`, which ` +
+								`cannot stand as ${context}: write \`${shown}[…]\` for an element.`,
+				);
+			}
+			// Step past the name only: its own subscripts may hold a bare array.
+		}
+	}
 }

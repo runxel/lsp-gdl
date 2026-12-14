@@ -198,3 +198,156 @@ test('a fixed parameter is Archicad\'s, however the part declares it', () => {
 	// snapshot that will always trail, so those names are never ours to judge.
 	assert.deepEqual(checkInPart('x = ac_bottomlevel[1]'), []);
 });
+
+// A whole array where one value is wanted. The corpus holds not one — 3860
+// bare array references, every one an item of a list, an assignment's whole
+// right-hand side, or the argument of a function that takes the whole array —
+// so these cases are the entire proof that the check fires.
+
+const WHOLE = /is a whole array/;
+const ROW = /is a whole row/;
+
+test('a whole array cannot be an index', () => {
+	// The project owner's example.
+	const msgs = check('dim arr_a[]\ndim arr_b[]\narr_a[1] = 42\nx = arr_b[arr_a]');
+	assert.equal(msgs.length, 1);
+	assert.equal(
+		msgs[0],
+		'`arr_a` is a whole array, which cannot stand as an index: write `arr_a[…]` for an ' +
+			"element. A whole array is only accepted as an item of a list — a command's " +
+			'arguments, `PUT`, `VALUES`, a `CALL`.',
+	);
+	assert.deepEqual(check('dim arr_a[]\ndim arr_b[]\nx = arr_b[arr_a[1]]'), []);
+	// Even as a statement of its own, and on the left of an assignment.
+	assert.match(check('dim arr_a[]\ndim arr_b[]\narr_b[arr_a]')[0], WHOLE);
+	assert.match(check('dim arr_a[]\ndim arr_b[]\narr_b[arr_a] = 1')[0], WHOLE);
+});
+
+test('a row of a two-dimensional array cannot be an index either', () => {
+	const msgs = check('dim m[][]\ndim a[]\nx = a[m[1]]');
+	assert.equal(msgs.length, 1);
+	assert.match(msgs[0], /^`m\[1\]` is a whole row of the two-dimensional array `m`/);
+	assert.match(check('dim m[3][2]\ndim a[]\nx = a[m]')[0], /write `m\[…\]\[…\]`/);
+	assert.deepEqual(check('dim m[][]\ndim a[]\nx = a[m[1][2]]'), []);
+});
+
+test('a whole array cannot be an operand', () => {
+	assert.match(check('dim arr[]\nx = arr + 1')[0], WHOLE);
+	assert.match(check('dim arr[]\nx = 1 + arr')[0], WHOLE);
+	assert.match(check('dim arr[]\nx = 2 * -arr')[0], WHOLE);
+	assert.match(check('dim arr[]\nx = a and arr')[0], WHOLE);
+	assert.match(check('dim m[][]\nx = m[1] * 2')[0], ROW);
+	// `=` is GDL's comparison too, and a comparison is an expression.
+	assert.match(check('dim arr[]\nif arr = 1 then x = 0')[0], WHOLE);
+	assert.match(check('dim arr[]\nx = (arr = 1)')[0], WHOLE);
+	// A list item with a sign in front is an expression too.
+	assert.match(check('dim arr[]\nadd -arr, 0, 0')[0], WHOLE);
+});
+
+test('a whole array cannot be a condition or a loop bound', () => {
+	assert.match(check('dim arr[]\nif arr then x = 0')[0], WHOLE);
+	assert.match(check('dim arr[]\nfor i = 1 to arr\nnext i')[0], WHOLE);
+	assert.match(check('dim arr[]\nwhile arr do\nendwhile')[0], WHOLE);
+});
+
+test('a scalar function takes one element, not the array', () => {
+	assert.match(check('dim arr[]\nx = str(arr, 1, 0)')[0], /an argument of `STR`/);
+	assert.match(check('dim arr[]\nx = (arr)')[0], /a bracketed expression/);
+	// …but some functions are made for the whole array.
+	assert.deepEqual(check('dim arr[]\nn = vardim1(arr)'), []);
+	assert.deepEqual(check('dim m[][]\nn = vardim2(m)'), []);
+	assert.deepEqual(check('dim arr[]\nn = request("FONTNAMES_LIST", "", arr)'), []);
+	assert.deepEqual(check('dim arr[]\nn = split(s, "%n", arr)'), []);
+	assert.deepEqual(check('dim arr[]\nn = callfunction(ch, "GetPolylineVertices", id, arr)'), []);
+});
+
+test('a whole array is accepted wherever values are listed', () => {
+	assert.deepEqual(check('dim arr[]\nput arr'), []);
+	assert.deepEqual(check('dim arr[]\nput 1, arr, 2'), []);
+	assert.deepEqual(check('dim arr[]\nvalues "p" arr, custom'), []);
+	assert.deepEqual(check('dim arr[]\nvalues "p" "a" + "b" arr'), []);
+	assert.deepEqual(check('dim arr[]\npoly2_b n, 7, 1, 2, arr'), []);
+	assert.deepEqual(check('dim arr[]\nif a then put arr else put 0'), []);
+	assert.deepEqual(check('dim arr[]\nprint arr'), []);
+	assert.deepEqual(check('dim arr[]\nend arr'), []);
+	// A row of a two-dimensional array, too.
+	assert.deepEqual(check('dim m[][]\nput m[1]'), []);
+});
+
+test('a whole array may be assigned and handed over by name', () => {
+	// LET is one of the guide's own whole-array statements.
+	assert.deepEqual(check('dim arr[]\ndim b[]\nb = arr'), []);
+	assert.deepEqual(check('dim arr[]\nlet b = arr'), []);
+	assert.deepEqual(check('dim arr[]\nif a then b = arr'), []);
+	assert.deepEqual(check('dim m[][]\ndim v[]\nm[1] = v'), []);
+	assert.deepEqual(check('dim arr[]\ncall "m" parameters a = arr, b = 1'), []);
+	assert.deepEqual(check('dim arr[]\ncall "m" parameters all a = arr'), []);
+	assert.deepEqual(check('dim arr[]\nparameters p = arr'), []);
+	assert.deepEqual(check('dim arr[]\ncall "m" parameters a = 1 returned_parameters arr'), []);
+	// A material's ADDITIONAL_DATA hands colour arrays over the same way —
+	// 37 times in `Billardtisch AOL` and `PV-Modul AOL`.
+	assert.deepEqual(
+		check('dim c[3]\ndefine material "m" 0, 1, 1, 1 additional_data x = 1, col = c'),
+		[],
+	);
+	// …but a named argument's value is still an expression.
+	assert.match(check('dim arr[]\ncall "m" parameters a = arr + 1')[0], WHOLE);
+});
+
+test('a whole array is judged only where a declaration says it is one', () => {
+	// A dict member is no array, even with a `DIM` of its name about.
+	assert.deepEqual(check('dim arr[]\nx = d.arr + 1'), []);
+	assert.deepEqual(check('dim arr[]\nx = d[1].arr + 1'), []);
+	// A name never `DIM`med is a scalar as far as we can tell.
+	assert.deepEqual(check('x = arr + 1'), []);
+	// A `DIM` below the use still makes it an array, source order not being
+	// execution order once GOSUB is in play.
+	assert.match(check('x = arr + 1\ndim arr[]')[0], WHOLE);
+});
+
+test('a whole parameter array or master array is judged too', () => {
+	assert.match(checkInPart('x = aSegmentWidths + 1')[0], WHOLE);
+	assert.match(checkInPart('x = a[gSegmentLengths]', '2d.gdl').at(-1)!, WHOLE);
+	// A parameter's dimension count is never read from the XML, so one index
+	// on a parameter is an element, never a row.
+	assert.deepEqual(checkInPart('x = aSegmentWidths[1] + 1'), []);
+	assert.deepEqual(checkInPart('put aSegmentWidths'), []);
+});
+
+test('a constant variable index is checked like a literal', () => {
+	assert.deepEqual(checkInPart('VAR = 3\ndim myarr[2]\nmyarr[VAR] = 41'), [
+		'`myarr` is declared with 2 elements, so index 3 (the value of `VAR`) is out of bounds.',
+	]);
+	assert.match(checkInPart('k = -1\ndim q[]\nq[k] = 1')[0], /indices start at 1/);
+	// Written twice with the same number is still one value.
+	assert.equal(checkInPart('n = 3\nif a then n = 3\ndim q[2]\nx = q[n]').length, 1);
+	assert.deepEqual(checkInPart('n = 2\ndim q[2]\nq[n] = 1'), []);
+});
+
+test('a variable that may hold something else is not judged', () => {
+	const body = '\ndim q[2]\nq[n] = 1';
+	assert.deepEqual(checkInPart('n = 3\nn = 1' + body), []);
+	assert.deepEqual(checkInPart('n = 3\nn = n + 1' + body), []);
+	assert.deepEqual(checkInPart('n = 3\nif a then n = m' + body), []);
+	assert.deepEqual(checkInPart('n = 3\nfor n = 1 to 2\nnext n' + body), []);
+	assert.deepEqual(checkInPart('n = 3\nr = request ("Name_of_program", "", n)' + body), []);
+	assert.deepEqual(checkInPart('n = 3\ncall "m" parameters all returned_parameters n' + body), []);
+	// 0 is a counter nothing increments any more, its reads guarded.
+	assert.deepEqual(checkInPart('n = 0\ndim q[]\nif n > 0 then x = q[n]'), []);
+	// A later `DIM` in a subroutine may well be the one that runs first.
+	assert.deepEqual(checkInPart('n = 4\ngosub "w"\ndim q[3]\nx = q[n]\nend\n"w":\ndim q[5]\nreturn'), []);
+	assert.deepEqual(checkInPart('n = 4\ndim q[5]\ndim q[3]\nx = q[n]'), []);
+	// A parameter's value comes from the dialog.
+	assert.deepEqual(checkInPart('A = 3\ndim q[2]\nq[A] = 1'), []);
+	// Outside a library part the other writers cannot be known.
+	assert.deepEqual(check('n = 3' + body), []);
+});
+
+test('a constant from the master script is checked, unless this script rewrites it', () => {
+	const uri = partUri('3d.gdl');
+	const master = (u: string) => (u === partUri('1d.gdl') ? 'IDX = 3' : undefined);
+	const run = (text: string) =>
+		provideArrayDiagnostics(analyze(uri, text), TextDocument.create(uri, 'gdl-hsf', 1, text), master);
+	assert.equal(run('dim q[2]\nq[IDX] = 1').length, 1);
+	assert.equal(run('IDX = 1\ndim q[2]\nq[IDX] = 1').length, 0);
+});
