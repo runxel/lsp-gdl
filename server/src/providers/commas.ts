@@ -28,7 +28,7 @@
  *
  *   is one statement, and the `MATERIAL` command never runs as a command.
  *
- * All three checks are deliberately narrow. A GDL command list can hold almost
+ * All of these checks are deliberately narrow. A GDL command list can hold almost
  * anything, so we only speak up where the reading is unambiguous.
  */
 
@@ -37,6 +37,8 @@ import type { TextDocument } from 'vscode-languageserver-textdocument';
 import type { GdlDocument, Statement } from '../gdl/analyzer';
 import type { Token } from '../gdl/lexer';
 import { KEYWORDS, lookup, lookupWithVariants } from '../gdl/keywords';
+import type { QuickFix } from './codeActions';
+import { MAX_LINE_LENGTH } from './format';
 
 export const SOURCE = 'gdl';
 
@@ -111,6 +113,12 @@ const CLAUSE_CONTINUATIONS = new Set([
 	'profiletypes_mask',
 	'mask',
 ]);
+
+/** The spellings of `VALUES`, none of which may stop at the name. */
+const VALUES_COMMANDS = new Set(['values', 'values{2}']);
+
+/** Sub-clauses a value list may open with, which are not plain values. */
+const VALUE_CLAUSES = new Set(['range', 'custom', 'filltypes_mask', 'profiletypes_mask']);
 
 /** True when only whitespace precedes `tok` on its physical line. */
 function atLineStart(text: string, tok: Token): boolean {
@@ -403,6 +411,88 @@ function isNamedArgument(toks: readonly Token[], i: number): boolean {
 }
 
 /**
+ * A `VALUES` that names its parameter and then lists nothing.
+ *
+ *     values{2} "AC_TitleFitMode"             <- comma missing
+ *         FIT_DRAWING, str_title_fit[1],
+ *         FIT_LAYOUT,  str_title_fit[2]
+ *
+ * The comma between name and list is optional on one line, but across a line
+ * break it is what holds the statement together: without it (or a `\`) the
+ * list is a statement of its own and the object does not run, so an `Error`.
+ * Reported by the project owner. `checkStrandedArguments` cannot see it, the
+ * line above the stranded list holding no comma.
+ *
+ * Only a name that is a single token is judged; anything longer may be a
+ * computed name run into its values, which tokens cannot tell apart.
+ */
+function checkNakedValues(stmt: Statement, after: Statement | undefined, td: TextDocument): Diagnostic[] {
+	const toks = stmt.tokens;
+	const diagnostics: Diagnostic[] = [];
+	let cursor = 0;
+	while (cursor < toks.length) {
+		let next = toks.length;
+		for (let j = cursor + 1; j < toks.length; j++) {
+			const t = toks[j];
+			if (t.type === 'identifier' && CLAUSE_STARTERS.has(t.lower)) {
+				next = j + 1;
+				break;
+			}
+		}
+
+		const command = toks[cursor];
+		// The clause ends ahead of the `ELSE` that opened the next one.
+		const end = next < toks.length && toks[next - 1].type === 'identifier' ? next - 1 : next;
+		const name = toks[cursor + 1];
+		if (
+			command.type === 'identifier' && VALUES_COMMANDS.has(command.lower) &&
+			end === cursor + 2 && (name.type === 'string' || name.type === 'identifier')
+		) {
+			diagnostics.push({
+				severity: DiagnosticSeverity.Error,
+				range: { start: td.positionAt(command.start), end: td.positionAt(name.end) },
+				message:
+					`\`${command.text.toUpperCase()}\` lists no values — the statement ends after ` +
+					`the name. To continue it on the next line, end this one with \`,\` or \`\\\`.`,
+				source: SOURCE,
+				data: end === toks.length ? valuesCommaFix(td, name.end, after) : undefined,
+			});
+		}
+		cursor = next;
+	}
+	return diagnostics;
+}
+
+/**
+ * The quick fix for `checkNakedValues`: a `,` straight after the name, ahead of
+ * any trailing comment.
+ *
+ * Offered only when a later line holds what reads as the list. Above an `ENDIF`
+ * or another command the comma would swallow that line, trading one error for
+ * another. Held to the 255-character limit like everything else that writes.
+ */
+function valuesCommaFix(td: TextDocument, at: number, after: Statement | undefined): QuickFix | undefined {
+	if (!after) return undefined;
+	const pos = td.positionAt(at);
+	if (td.positionAt(after.start).line <= pos.line) return undefined;
+	const first = after.tokens[0];
+	const isList =
+		isBareExpression(after) || (first.type === 'identifier' && VALUE_CLAUSES.has(first.lower));
+	if (!isList) return undefined;
+
+	const line = td
+		.getText({ start: { line: pos.line, character: 0 }, end: { line: pos.line + 1, character: 0 } })
+		.replace(/[\r\n]+$/, '');
+	if (line.length + 1 > MAX_LINE_LENGTH) return undefined;
+	return {
+		quickFix: {
+			title: 'Continue the statement with `,`',
+			edits: [{ range: { start: pos, end: pos }, newText: ',' }],
+		},
+	};
+}
+
+/**
  * A statement that continued across a line break onto what looks like a new
  * command — the signature of a comma that should not be there.
  */
@@ -569,10 +659,11 @@ function checkStrandedArguments(doc: GdlDocument, td: TextDocument): Diagnostic[
 
 export function provideCommaDiagnostics(doc: GdlDocument, td: TextDocument): Diagnostic[] {
 	const diagnostics: Diagnostic[] = [];
-	for (const stmt of doc.statements) {
+	for (const [s, stmt] of doc.statements.entries()) {
 		const missing = checkMissingCommas(stmt, td);
 		diagnostics.push(...missing);
 		diagnostics.push(...checkEmptyArguments(stmt, td));
+		diagnostics.push(...checkNakedValues(stmt, doc.statements[s + 1], td));
 		// A comma already named in this statement is the same slip twice over.
 		if (missing.length === 0) diagnostics.push(...checkArgumentCount(stmt, doc.text, td));
 		diagnostics.push(...checkTrailingCommas(stmt, doc.text, td));

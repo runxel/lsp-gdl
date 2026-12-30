@@ -7,8 +7,8 @@
  * So nothing is re-derived here, and this module holds no language knowledge:
  * it only turns a `QuickFix` back into a `CodeAction`.
  *
- * The first, and so far only, producer is `checkMissingContinuations` in
- * `diagnostics.ts`.
+ * The producers are `checkMissingContinuations` in `diagnostics.ts` and
+ * `checkNakedValues` in `commas.ts`.
  */
 
 import { CodeAction, CodeActionKind, type Diagnostic, type TextEdit } from 'vscode-languageserver/node';

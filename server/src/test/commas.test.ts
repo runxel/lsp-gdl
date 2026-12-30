@@ -12,6 +12,7 @@ import { strict as assert } from 'node:assert';
 import { DiagnosticSeverity } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { analyze } from '../gdl/analyzer';
+import { provideCodeActions } from '../providers/codeActions';
 import { provideCommaDiagnostics } from '../providers/commas';
 
 const URI = 'file:///Obj/scripts/3d.gdl';
@@ -255,3 +256,57 @@ test('a gap in the text is too weak a signal to judge', () => {
 	// anyone to put a comma after it would be wrong.
 	assert.deepEqual(check('material gs_mat\nfoo'), []);
 });
+
+// --- a VALUES that stops at its name -----------------------------------------
+
+const NAKED =
+	'`VALUES{2}` lists no values — the statement ends after the name. ' +
+	'To continue it on the next line, end this one with `,` or `\\`.';
+
+test('a VALUES ending at the name is flagged', () => {
+	const src = 'values{2} "AC_TitleFitMode"\n\tFIT_DRAWING, str_title_fit[1],\n\tFIT_LAYOUT,\tstr_title_fit[2]';
+	assert.deepEqual(check(src), [NAKED]);
+	assert.deepEqual(check('values{2} "AC_TitleFitMode" ! note'), [NAKED]);
+	assert.equal(check('values "gs_leaf_thk"').length, 1);
+	assert.equal(check('if a then values{2} "x" else values{2} "y" 1, `one`').length, 1);
+	assert.equal(check('if a then values{2} "x" 1, `one` else values{2} "y"').length, 1);
+});
+
+function fixed(text: string): string | undefined {
+	const td = TextDocument.create(URI, 'gdl-hsf', 1, text);
+	const [d] = provideCommaDiagnostics(analyze(URI, text), td);
+	const [action] = provideCodeActions(URI, [d]);
+	const edits = action?.edit?.changes?.[URI];
+	return edits && TextDocument.applyEdits(td, edits);
+}
+
+test('the quick fix adds the comma, ahead of any comment', () => {
+	assert.equal(fixed('values{2} "x"\n\tA, b[1]'), 'values{2} "x",\n\tA, b[1]');
+	assert.equal(fixed('values{2} "x" ! note\n\tA, b[1]'), 'values{2} "x", ! note\n\tA, b[1]');
+	assert.equal(fixed('values "x"\n\n\trange [0, 1]'), 'values "x",\n\n\trange [0, 1]');
+	assert.deepEqual(check(fixed('values{2} "x"\n\t1, `one`')!), []);
+});
+
+test('no quick fix where a comma would swallow a command', () => {
+	assert.equal(fixed('values{2} "x"'), undefined);
+	assert.equal(fixed('values{2} "x"\nendif'), undefined);
+	assert.equal(fixed('values{2} "x"\nlock "y"'), undefined);
+	assert.equal(fixed('values{2} "x"\na = 1'), undefined);
+	assert.equal(fixed('values{2} "x" : y'), undefined);
+	assert.equal(fixed('if a then values "x" else values "y" 1\n2, 3'), undefined);
+});
+
+test('no quick fix where the line would pass 255 characters', () => {
+	const long = (n: number) => `values "${'x'.repeat(n - 'values ""'.length)}"\n\t1, 2`;
+	assert.ok(fixed(long(254)));
+	assert.equal(fixed(long(255)), undefined);
+});
+
+test('a VALUES with its list, however it is joined, is not flagged', () => {
+	assert.deepEqual(check('values{2} "AC_TitleFitMode",\n\tFIT_DRAWING, str_title_fit[1]'), []);
+	assert.deepEqual(check('values{2} "AC_TitleFitMode" \\\n\tFIT_DRAWING, str_title_fit[1]'), []);
+	assert.deepEqual(check('values "gs_leaf_thk" custom'), []);
+	assert.deepEqual(check('values "gs_leaf_thk" range [0, 1]'), []);
+	assert.deepEqual(check('values{2} "iMidGeometry" aMidGeometry, sMidGeometry'), []);
+});
+
